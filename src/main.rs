@@ -691,7 +691,9 @@ fn main() {
     let ipc_watch = watch.clone();
     let load_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
+    let mut web_context = wry::WebContext::new(Some(env::temp_dir().join("mdview-webview2")));
     let webview = WebViewBuilder::new(&window)
+        .with_web_context(&mut web_context)
         .with_background_color(bg)
         .with_html(shell)
         .with_custom_protocol(IMG_SCHEME.to_string(), serve_image)
