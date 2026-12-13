@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # potrzebne do utworzenia releasea
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          if ($tag -ne $ver) {
+            Write-Error "Tag ($tag) != version in Cargo.toml ($ver)"
+            exit 1
+          }
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Prepare files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/mdview.exe dist/mdview.exe
+          $hash = (Get-FileHash dist/mdview.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  mdview.exe" | Out-File -Encoding ascii dist/mdview.exe.sha256
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            dist/mdview.exe dist/mdview.exe.sha256 \
+            --title "${{ github.ref_name }}" \
+            --generate-notes
