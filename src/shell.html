@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; script-src 'nonce-%NONCE%'">
-<title>mdview</title>
+<title>MD viewer</title>
 <style>
 :root{color-scheme:light dark;--bar:#e6e6ea;--act:#ffffff;--fg:#1f1f1f;--hov:#00000014}
 @media (prefers-color-scheme:dark){:root{--bar:#202020;--act:#121212;--fg:#e6e6e6;--hov:#ffffff1f}}
@@ -49,6 +49,29 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
 #doc img{max-width:100%}
 #doc a{color:#4493f8}
 #doc hr{border:0;border-top:1px solid #8886}
+.codewrap{position:relative}
+.copybtn{position:absolute;top:8px;right:8px;display:flex;align-items:center;justify-content:center;
+  width:28px;height:28px;padding:0;border:1px solid #8886;border-radius:5px;background:var(--bar);
+  color:inherit;cursor:pointer;opacity:0;transition:opacity .12s}
+.copybtn svg{width:16px;height:16px;fill:currentColor;pointer-events:none}
+.codewrap:hover .copybtn,.copybtn:focus-visible{opacity:.95}
+.copybtn:hover{background:var(--act)}
+.copybtn.done{opacity:1;border-color:#2ea043;color:#2ea043}
+.copybtn.fail{opacity:1;border-color:#d1242f;color:#d1242f}
+
+/* print: the whole document of the active tab, without tab bar and menu, always light theme */
+@media print{
+  @page{margin:15mm}
+  :root{color-scheme:light;--act:#fff;--fg:#000}
+  html,body{display:block;height:auto;overflow:visible;background:#fff;color:#000}
+  #bar,#menu,.copybtn{display:none!important}
+  #content{display:block;height:auto;overflow:visible}
+  #doc{max-width:none;margin:0;padding:0}
+  #doc pre{white-space:pre-wrap;word-break:break-word;border:1px solid #8886}
+  #doc h1,#doc h2,#doc h3,#doc h4,#doc h5,#doc h6{break-after:avoid}
+  #doc img,#doc tr,#doc blockquote{break-inside:avoid}
+  #doc a{color:#0b57d0}
+}
 </style>
 </head>
 <body>
@@ -118,11 +141,61 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
     if (a && a.scrollIntoView) a.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
+  // icons (VS Code codicons): copy and check mark
+  var ICON_COPY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M4 4l1-1h5.414L14 6.586V14l-1 1H5l-1-1V4zm9 3l-3-3H5v10h8V7z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M3 1L2 2v10l1 1V2h6.414l-1-1H3z"/></svg>';
+  var ICON_OK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M14.431 3.323l-8.47 10-.79-.036-3.35-4.77.818-.574 2.978 4.24 8.051-9.506.764.646z"/></svg>';
+
+  function copyText(text) {
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (x) {}
+      document.body.removeChild(ta);
+      contentEl.focus({ preventScroll: true });
+      return ok;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function () { return true; },
+        function () { return fallback(); });
+    }
+    return Promise.resolve(fallback());
+  }
+
+  function addCopyButtons() {
+    docEl.querySelectorAll('pre').forEach(function (pre) {
+      var wrap = document.createElement('div');
+      wrap.className = 'codewrap';
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'copybtn';
+      b.innerHTML = ICON_COPY;
+      b.title = 'Copy';
+      b.setAttribute('aria-label', 'Copy');
+      b.addEventListener('click', function (e) {
+        e.stopPropagation();
+        copyText(pre.textContent.replace(/\n$/, '')).then(function (ok) {
+          var cls = ok ? 'done' : 'fail';
+          if (ok) b.innerHTML = ICON_OK;
+          b.classList.add(cls);
+          setTimeout(function () { b.innerHTML = ICON_COPY; b.classList.remove(cls); }, 1500);
+        });
+      });
+      wrap.appendChild(b);
+    });
+  }
+
   function renderDoc() {
     var t = tabs[active];
     if (t) {
       docEl.className = '';
       docEl.innerHTML = t.html;
+      addCopyButtons();
       contentEl.scrollTop = t.scroll || 0;
       post('title:' + t.path);
     } else {
@@ -140,9 +213,9 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
 
   function activate(i) { saveScroll(); active = i; render(); }
 
-  // viaMouse = zamknięcie myszką na karcie; ostatnia karta zamyka wtedy program
-  function closeTab(i, viaMouse) {
-    if (viaMouse && tabs.length === 1) { post('quit'); return; }
+  // quitOnLast = closing the last tab quits the program (mouse click on the tab, Ctrl+F4)
+  function closeTab(i, quitOnLast) {
+    if (quitOnLast && tabs.length === 1) { post('quit'); return; }
     saveScroll();
     post('unwatch:' + tabs[i].path);
     tabs.splice(i, 1);
@@ -152,7 +225,7 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
     render();
   }
 
-  // wywoływane z Rusta: {path, name, html}
+  // called from Rust: {path, name, html}
   window.addTab = function (t) {
     saveScroll();
     var i = tabs.findIndex(function (x) { return x.path === t.path; });
@@ -162,7 +235,7 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
     render();
   };
 
-  // odświeżenie treści po zmianie pliku: bez przełączania karty, z zachowaniem przewijania
+  // content refresh after the file changed: no tab switch, scroll position preserved
   window.updateTab = function (t) {
     var i = tabs.findIndex(function (x) { return x.path === t.path; });
     if (i < 0) return;
@@ -188,10 +261,10 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
   document.addEventListener('click', function () { menuEl.hidden = true; });
   window.addEventListener('blur', function () { menuEl.hidden = true; });
 
-  // przewijanie kart kółkiem myszy
+  // scrolling the tab bar with the mouse wheel
   tabsEl.addEventListener('wheel', function (e) { tabsEl.scrollLeft += e.deltaY; });
 
-  // linki w dokumencie: nigdy nie nawigujemy w oknie, http(s) otwiera Rust w przeglądarce
+  // links in the document: never navigate inside the window, Rust opens http(s) in the browser
   docEl.addEventListener('click', function (e) {
     var a = e.target.closest && e.target.closest('a[href]');
     if (!a) return;
@@ -201,19 +274,28 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
       try { var el = document.getElementById(decodeURIComponent(h.slice(1))); if (el) el.scrollIntoView(); } catch (x) {}
     } else if (/^https?:\/\//i.test(h)) {
       post('url:' + h);
+    } else if (active >= 0 && tabs[active]) {
+      // link to a local file (e.g. a table of contents): Rust resolves the path relative to
+      // the current file and opens it in a new tab
+      post('rel:' + tabs[active].path + '|' + h);
     }
   });
   docEl.addEventListener('auxclick', function (e) {
     if (e.target.closest && e.target.closest('a')) e.preventDefault();
   });
 
-  // skróty
+  // shortcuts
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') { menuEl.hidden = true; return; }
     if (!e.ctrlKey || e.altKey) return;
     var k = e.key.toLowerCase();
     if (k === 'o') { e.preventDefault(); run('open'); }
     else if (k === 'w') { e.preventDefault(); run('close'); }
+    else if (k === 'f4') {
+      // like closing a tab with the mouse: the last tab (or no tab at all) quits the program
+      e.preventDefault();
+      if (active >= 0) closeTab(active, true); else post('quit');
+    }
     else if (k === 'q') { e.preventDefault(); run('quit'); }
     else if (e.key === 'Tab' && tabs.length > 1) {
       e.preventDefault();

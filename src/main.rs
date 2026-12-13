@@ -10,7 +10,7 @@ use std::{
     io::{Read, Write},
     mem::ManuallyDrop,
     os::windows::io::{FromRawHandle, RawHandle},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -68,14 +68,14 @@ enum Ev {
     Quit,
 }
 
-// ---------- monitorowanie zmian plików (odpytywanie daty modyfikacji i rozmiaru) ----------
+// ---------- file change monitoring (polling modification time and size) ----------
 
 type Stamp = (SystemTime, u64);
 
 struct Watched {
     enabled: bool,
-    emitted: Option<Stamp>, // stan pliku, który jest już wyświetlony
-    seen: Option<Stamp>,    // stan z poprzedniego sprawdzenia (czekamy aż się ustabilizuje)
+    emitted: Option<Stamp>, // state of the file that is already displayed
+    seen: Option<Stamp>,    // state from the previous check (we wait until it settles)
 }
 
 type WatchMap = Arc<Mutex<HashMap<String, Watched>>>;
@@ -85,7 +85,7 @@ fn stamp_of(path: &str) -> Option<Stamp> {
     Some((m.modified().ok()?, m.len()))
 }
 
-// Wywoływane tuż przed (ponownym) wczytaniem pliku do karty.
+// Called right before a file is (re)loaded into a tab.
 fn watch_register(watch: &WatchMap, path: &str) {
     let st = stamp_of(path);
     if let Ok(mut m) = watch.lock() {
@@ -108,7 +108,7 @@ fn start_watcher(watch: WatchMap, proxy: EventLoopProxy<Ev>) {
                 if !w.enabled {
                     continue;
                 }
-                // plik chwilowo nieobecny (zapis atomowy edytora): nic nie zmieniamy
+                // file temporarily missing (editor's atomic save): change nothing
                 let Some(cur) = stamp_of(path) else { continue };
                 if Some(cur) != w.emitted && Some(cur) == w.seen {
                     w.emitted = Some(cur);
@@ -123,7 +123,7 @@ fn start_watcher(watch: WatchMap, proxy: EventLoopProxy<Ev>) {
     });
 }
 
-// ---------- IPC z JavaScript (obsługa obu wariantów sygnatury w wry) ----------
+// ---------- IPC from JavaScript (handles both handler signature variants in wry) ----------
 
 trait IpcBody {
     fn ipc_body(&self) -> String;
@@ -164,10 +164,18 @@ fn handle_ipc(msg: &str, proxy: &EventLoopProxy<Ev>, watch: &WatchMap) {
             });
         }
         m if m.starts_with("url:") => open_external(&m[4..]),
+        // rel:<path of the current file>|<href> - link to another Markdown file
+        m if m.starts_with("rel:") => {
+            if let Some((from, href)) = m[4..].split_once('|') {
+                if let Some(p) = resolve_link(from, href) {
+                    let _ = proxy.send_event(Ev::Open(p));
+                }
+            }
+        }
         m if m.starts_with("title:") => {
             let _ = proxy.send_event(Ev::Title(m[6..].to_string()));
         }
-        // watch:1:<ścieżka> albo watch:0:<ścieżka>
+        // watch:1:<path> or watch:0:<path>
         m if m.starts_with("watch:") => {
             let rest = &m[6..];
             if let (Some(flag), Some(path)) = (rest.get(..1), rest.get(2..)) {
@@ -187,6 +195,36 @@ fn handle_ipc(msg: &str, proxy: &EventLoopProxy<Ev>, watch: &WatchMap) {
     }
 }
 
+// Resolves a relative link from the document `from` to an existing Markdown file.
+// Returns None for anything else (other file types, URL schemes, missing file).
+fn resolve_link(from: &str, href: &str) -> Option<String> {
+    let href = href.split(['#', '?']).next()?;
+    if href.is_empty() || href.len() > 4096 {
+        return None;
+    }
+    let decoded = pct_decode(href);
+    // URL scheme (e.g. mailto:, file:) - a colon that is not part of a drive letter (C:\...)
+    if decoded.find(':').map_or(false, |i| i > 1) {
+        return None;
+    }
+    let base = Path::new(from).parent()?;
+    let mut out = PathBuf::new();
+    for c in base.join(&decoded).components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if is_markdown(&out) && out.is_file() {
+        Some(out.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
 fn open_external(url: &str) {
     let ok = (url.starts_with("http://") || url.starts_with("https://"))
         && url.len() < 4096
@@ -198,7 +236,7 @@ fn open_external(url: &str) {
     }
 }
 
-// ---------- pomocnicze ----------
+// ---------- helpers ----------
 
 fn data_dir() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
@@ -251,11 +289,11 @@ fn render_md(text: &str) -> String {
     o.extension.tasklist = true;
     o.extension.autolink = true;
     o.extension.footnotes = true;
-    // render.unsafe_ = false (domyślnie): surowy HTML z pliku jest usuwany
+    // render.unsafe_ = false (default): raw HTML from the file is stripped
     markdown_to_html(text, &o)
 }
 
-// ---------- obrazki lokalne: osadzane w dokumencie jako data: ----------
+// ---------- local images: embedded in the document as data: URIs ----------
 
 fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -302,7 +340,7 @@ fn local_image(url: &str, base: &Path, budget: &mut u64) -> Option<String> {
         return None;
     }
     let decoded = pct_decode(&url.replace("&amp;", "&"));
-    let path = base.join(&decoded); // ścieżka bezwzględna zastępuje bazową
+    let path = base.join(&decoded); // an absolute path replaces the base
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let mime = match ext.as_str() {
         "png" => "image/png",
@@ -348,7 +386,7 @@ fn inline_images(html: &str, base: &Path) -> String {
     out
 }
 
-// func: "addTab" (nowa/aktywowana karta) albo "updateTab" (ciche odświeżenie treści)
+// func: "addTab" (new/activated tab) or "updateTab" (silent content refresh)
 fn tab_script(path: &str, func: &str) -> String {
     let p = PathBuf::from(path);
     let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -383,7 +421,7 @@ fn bring_to_front(w: &Window) {
     w.set_focus();
 }
 
-// ---------- jedna instancja: named pipe ----------
+// ---------- single instance: named pipe ----------
 
 fn pipe_name() -> String {
     let user: String = env::var("USERNAME")
@@ -394,7 +432,7 @@ fn pipe_name() -> String {
     format!(r"\\.\pipe\mdview-{}", user)
 }
 
-// Tworzy pierwszą (i jedyną) instancję pipe'a. Zwraca None, jeśli już istnieje.
+// Creates the first (and only) pipe instance. Returns None if it already exists.
 fn create_pipe() -> Option<usize> {
     let name: Vec<u16> = pipe_name().encode_utf16().chain(std::iter::once(0)).collect();
     // PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -441,13 +479,13 @@ fn start_pipe_server(handle: usize, proxy: EventLoopProxy<Ev>) {
     });
 }
 
-// Przekazuje ścieżki do działającej instancji. false = żadna nie działa.
+// Passes paths to the running instance. false = none is running.
 fn send_to_running(paths: &[String]) -> bool {
     let name = pipe_name();
     for _ in 0..20 {
         match OpenOptions::new().write(true).open(&name) {
             Ok(mut f) => {
-                // pozwól działającemu oknu wyjść na wierzch
+                // allow the running window to come to the foreground
                 unsafe {
                     AllowSetForegroundWindow(u32::MAX);
                 }
@@ -464,7 +502,7 @@ fn send_to_running(paths: &[String]) -> bool {
     false
 }
 
-// ---------- zapamiętywanie okna ----------
+// ---------- remembering window state ----------
 
 struct State {
     x: i32,
@@ -513,8 +551,8 @@ fn same_res(m: &MonitorHandle, s: &State) -> bool {
     sz.width == s.mon_w && sz.height == s.mon_h && (m.scale_factor() - s.mon_scale).abs() < 0.01
 }
 
-// Monitor o tej samej rozdzielczości i skali: najpierw ten sam (nazwa), potem w tym samym
-// miejscu pulpitu, na końcu dowolny pasujący (np. gdy został tylko jeden monitor).
+// Monitor with the same resolution and scale: first the same one (by name), then the one at the
+// same desktop position, finally any matching one (e.g. when only one monitor is left).
 fn pick_monitor<'a>(mons: &'a [MonitorHandle], s: &State) -> Option<&'a MonitorHandle> {
     mons.iter()
         .find(|m| same_res(m, s) && m.name().as_deref() == Some(s.mon_name.as_str()))
@@ -536,7 +574,7 @@ fn restore_rect(
     let ms = m.size();
     let w = s.w.min(ms.width).max(300);
     let h = s.h.min(ms.height).max(200);
-    // pozycja względem monitora, na którym okno było zapisane
+    // position relative to the monitor the window was saved on
     let rel_x = s.x - s.mon_x;
     let rel_y = s.y - s.mon_y;
     let min_x = mp.x - 16;
@@ -576,7 +614,7 @@ fn main() {
 
     let args: Vec<String> = env::args().skip(1).map(|a| abs_path(&a)).collect();
 
-    // Albo przekazujemy ścieżki do działającej instancji, albo sami zostajemy nią.
+    // Either pass the paths to the running instance, or become that instance ourselves.
     let mut pipe: Option<usize> = None;
     for _ in 0..30 {
         if send_to_running(&args) {
@@ -603,8 +641,8 @@ fn main() {
     let rect = saved.as_ref().and_then(|s| restore_rect(&mons, s));
 
     let mut builder = WindowBuilder::new()
-        .with_title("mdview")
-        .with_visible(false) // pokażemy po wyrenderowaniu treści
+        .with_title("MD viewer")
+        .with_visible(false) // shown once the content is rendered
         .with_window_icon(Icon::from_resource(1, None).ok());
     builder = match (&saved, rect) {
         (Some(s), Some((pos, size))) => builder
@@ -642,7 +680,7 @@ fn main() {
                     }
                 }
             }
-            true // blokuj domyślne zachowanie WebView (nawigację do upuszczonego pliku)
+            true // block the WebView default behavior (navigating to the dropped file)
         })
         .with_navigation_handler(|url| {
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -655,7 +693,7 @@ fn main() {
         .build()
         .unwrap();
 
-    // zabezpieczenie: pokaż okno po 1,5 s, nawet gdyby sygnał "ready" nie nadszedł
+    // safeguard: show the window after 1.5 s even if the "ready" signal never arrives
     let fallback = proxy.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(1500));
@@ -700,7 +738,7 @@ fn main() {
             }
             Event::UserEvent(Ev::Changed(p)) => {
                 if loaded {
-                    // ciche odświeżenie treści; okna nie przywracamy ani nie wynosimy na wierzch
+                    // silent content refresh; the window is neither restored nor brought to the front
                     let _ = webview.evaluate_script(&tab_script(&p, "updateTab"));
                     if shown && !focused {
                         window.request_user_attention(Some(UserAttentionType::Informational));
@@ -714,9 +752,9 @@ fn main() {
             }
             Event::UserEvent(Ev::Title(t)) => {
                 if t.is_empty() {
-                    window.set_title("mdview");
+                    window.set_title("MD viewer");
                 } else {
-                    window.set_title(&format!("{} - mdview", t));
+                    window.set_title(&format!("{} - MD viewer", t));
                 }
             }
             Event::UserEvent(Ev::Quit) => {
