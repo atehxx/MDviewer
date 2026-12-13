@@ -2,6 +2,7 @@
 
 use comrak::{markdown_to_html, Options};
 use std::{
+    borrow::Cow,
     collections::{hash_map::RandomState, HashMap},
     env,
     ffi::c_void,
@@ -13,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -53,10 +54,15 @@ extern "system" {
 const SHELL: &str = include_str!("shell.html");
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE: u64 = 15 * 1024 * 1024;
-const MAX_IMAGES_TOTAL: u64 = 60 * 1024 * 1024;
+// Local images are served by the custom protocol "mdimg" straight from disk. On Windows, wry
+// exposes it as http://mdimg.localhost/ (keep this in sync with `img-src` in shell.html).
+const IMG_SCHEME: &str = "mdimg";
+const IMG_BASE: &str = "http://mdimg.localhost/";
 const ERROR_PIPE_BUSY: i32 = 231;
 const ERROR_PIPE_CONNECTED: i32 = 535;
 static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+// Bumped on every render; part of image URLs so a re-rendered tab never shows a stale image.
+static IMG_GEN: AtomicU64 = AtomicU64::new(0);
 
 enum Ev {
     PageLoaded,
@@ -293,22 +299,7 @@ fn render_md(text: &str) -> String {
     markdown_to_html(text, &o)
 }
 
-// ---------- local images: embedded in the document as data: URIs ----------
-
-fn b64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for c in data.chunks(3) {
-        let b1 = *c.get(1).unwrap_or(&0) as u32;
-        let b2 = *c.get(2).unwrap_or(&0) as u32;
-        let n = ((c[0] as u32) << 16) | (b1 << 8) | b2;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
+// ---------- local images: served from disk by a custom protocol ----------
 
 fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -329,7 +320,36 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn local_image(url: &str, base: &Path, budget: &mut u64) -> Option<String> {
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        _ => return None,
+    })
+}
+
+// Turns a relative/absolute local image path from the document into an mdimg URL.
+// The file itself is not read here; the protocol handler does that when the page asks for it.
+fn local_image_url(url: &str, base: &Path, ver: u64) -> Option<String> {
     let lower = url.to_ascii_lowercase();
     if url.is_empty()
         || lower.starts_with("data:")
@@ -341,32 +361,15 @@ fn local_image(url: &str, base: &Path, budget: &mut u64) -> Option<String> {
     }
     let decoded = pct_decode(&url.replace("&amp;", "&"));
     let path = base.join(&decoded); // an absolute path replaces the base
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        "svg" => "image/svg+xml",
-        "avif" => "image/avif",
-        _ => return None,
-    };
-    let len = fs::metadata(&path).ok()?.len();
-    if len > MAX_IMAGE || len > *budget {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
-    *budget -= bytes.len() as u64;
-    Some(format!("data:{};base64,{}", mime, b64(&bytes)))
+    image_mime(&path)?;
+    Some(format!("{}{}?v={}", IMG_BASE, pct_encode(&path.to_string_lossy()), ver))
 }
 
-fn inline_images(html: &str, base: &Path) -> String {
+fn rewrite_images(html: &str, base: &Path) -> String {
     const KEY: &str = "<img src=\"";
+    let ver = IMG_GEN.fetch_add(1, Ordering::Relaxed);
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
-    let mut budget = MAX_IMAGES_TOTAL;
     while let Some(i) = rest.find(KEY) {
         let start = i + KEY.len();
         out.push_str(&rest[..start]);
@@ -376,14 +379,39 @@ fn inline_images(html: &str, base: &Path) -> String {
             break;
         };
         let url = &tail[..end];
-        match local_image(url, base, &mut budget) {
-            Some(data_uri) => out.push_str(&data_uri),
+        match local_image_url(url, base, ver) {
+            Some(u) => out.push_str(&u),
             None => out.push_str(url),
         }
         rest = &tail[end..];
     }
     out.push_str(rest);
     out
+}
+
+// Protocol handler: the URL path is the percent-encoded absolute path of the image file.
+// Responses are marked no-store so the WebView never caches an image that changed on disk.
+fn serve_image(req: wry::http::Request<Vec<u8>>) -> wry::http::Response<Cow<'static, [u8]>> {
+    fn reply(code: u16, mime: &str, body: Cow<'static, [u8]>) -> wry::http::Response<Cow<'static, [u8]>> {
+        wry::http::Response::builder()
+            .status(code)
+            .header("Content-Type", mime)
+            .header("Cache-Control", "no-store")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(body)
+            .unwrap()
+    }
+    let not_found = || reply(404, "text/plain", Cow::Borrowed(&[]));
+
+    let path = PathBuf::from(pct_decode(req.uri().path().trim_start_matches('/')));
+    let Some(mime) = image_mime(&path) else { return not_found() };
+    match fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_IMAGE => match fs::read(&path) {
+            Ok(bytes) => reply(200, mime, Cow::Owned(bytes)),
+            Err(_) => not_found(),
+        },
+        _ => not_found(),
+    }
 }
 
 // func: "addTab" (new/activated tab) or "updateTab" (silent content refresh)
@@ -400,7 +428,7 @@ fn tab_script(path: &str, func: &str) -> String {
         Ok(_) => match fs::read(&p) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                inline_images(&render_md(text.trim_start_matches('\u{feff}')), &base)
+                rewrite_images(&render_md(text.trim_start_matches('\u{feff}')), &base)
             }
             Err(e) => err(e.to_string()),
         },
@@ -666,6 +694,7 @@ fn main() {
     let webview = WebViewBuilder::new(&window)
         .with_background_color(bg)
         .with_html(shell)
+        .with_custom_protocol(IMG_SCHEME.to_string(), serve_image)
         .with_ipc_handler(move |req| handle_ipc(&req.ipc_body(), &ipc_proxy, &ipc_watch))
         .with_on_page_load_handler(move |event, _url| {
             if let PageLoadEvent::Finished = event {

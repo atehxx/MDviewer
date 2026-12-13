@@ -14,7 +14,7 @@ Built with Rust: [`wry`](https://github.com/tauri-apps/wry) (WebView2) + [`tao`]
 - **Open files** by command-line argument, `Ctrl+O` dialog, drag & drop onto the window, or "Open with" / default-app association.
 - **Navigation between documents** – a relative link to another Markdown file (e.g. a table of contents like `demo/README.md`) opens that file in a **new tab** (or switches to it if already open).
 - **Links** – `http(s)` links open in the default browser; `#anchor` links scroll inside the document.
-- **Local images** (`png`, `jpg`, `gif`, `webp`, `bmp`, `ico`, `svg`, `avif`) referenced with relative or absolute paths are embedded into the page; remote `https` images are allowed too.
+- **Local images** (`png`, `jpg`, `gif`, `webp`, `bmp`, `ico`, `svg`, `avif`) referenced with relative or absolute paths are loaded straight from disk (nothing is copied or embedded); remote `https` images are allowed too.
 - **Code blocks** get a copy-to-clipboard icon button (top-right, appears on hover), like in VS Code.
 - **Printing** (`Ctrl+P`) prints the whole document of the active tab (multi-page, no tab bar, always light theme).
 - **Window state** – position, size, maximized state and monitor are remembered and restored only when a monitor with the same resolution and scale exists.
@@ -46,7 +46,7 @@ mdview.exe a.md b.md c.md        # open several files (one tab each, max 64 per 
 
 To make it the default viewer: right-click a `.md` file → *Open with* → *Choose another app* → select `mdview.exe` → *Always*.
 
-Limits: file ≤ 20 MB, single image ≤ 15 MB, all embedded images together ≤ 60 MB. Files are read as UTF-8 (lossy), a BOM is stripped.
+Limits: Markdown file ≤ 20 MB, single local image ≤ 15 MB (no total limit for images). Files are read as UTF-8 (lossy), a BOM is stripped.
 
 A demo set lives in [`demo/`](demo) – open `demo/README.md` and click through the table of contents to test links, images, tables, code, a long document and Unicode.
 
@@ -100,7 +100,7 @@ There are no automated tests. After a change, build and click through `demo/`.
  Rust (main.rs)                                   WebView2 (shell.html)
  ┌───────────────────────────┐   evaluate_script  ┌──────────────────────────┐
  │ read file → comrak → HTML │ ─────────────────► │ addTab({path,name,html}) │
- │ inline local images       │                    │ updateTab({...})         │
+ │ serves local images       │                    │ updateTab({...})         │
  │ file watcher (500 ms)     │ ◄───────────────── │ window.ipc.postMessage   │
  │ window state, dialogs     │      IPC strings   │ tabs, menu, shortcuts    │
  └───────────────────────────┘                    └──────────────────────────┘
@@ -134,7 +134,13 @@ Native events go through an `Ev` enum on the `tao` event loop proxy: `PageLoaded
 
 ### Markdown → HTML
 
-`render_md` (comrak, `default-features = false`) with table, strikethrough, tasklist, autolink and footnotes enabled and `unsafe_` left **off**. Afterwards `inline_images` replaces local `<img src="…">` with `data:` URIs (percent-decoding the path, whitelisting extensions, enforcing the size budget).
+`render_md` (comrak, `default-features = false`) with table, strikethrough, tasklist, autolink and footnotes enabled and `unsafe_` left **off**. Afterwards `rewrite_images` points every local `<img src="…">` at the custom protocol: the path is resolved against the document's folder and put, percent-encoded, into a URL like `http://mdimg.localhost/<encoded absolute path>?v=<n>` (extensions are whitelisted). Nothing is read at render time.
+
+### Local images (custom protocol)
+
+The `mdimg` protocol is registered with `with_custom_protocol` (`serve_image` in `main.rs`). When the page loads an `<img>`, the handler decodes the path from the URL, checks the extension and the size (≤ 15 MB), reads the file from its original location and returns the bytes with the right `Content-Type`; anything else is a `404` (the browser shows a broken image). No copies are made and no state is kept in Rust.
+
+Responses carry `Cache-Control: no-store`, and the `?v=<n>` counter changes on every render, so a changed image is never served from the WebView's cache. A change to an image file alone does not trigger a reload (only the `.md` file is watched); re-saving the `.md` or reopening the file refreshes it.
 
 > Heading anchors: comrak's `header_ids` extension is **not** enabled, so headings have no `id`s and `#heading` links do not scroll yet (footnote anchors do work).
 
@@ -148,10 +154,10 @@ The first process creates a named pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE`. Lat
 
 ### Security model
 
-- CSP in `shell.html`: `default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; script-src 'nonce-…'` – the nonce is a fresh random value per launch (`%NONCE%` placeholder replaced in `main.rs`).
+- CSP in `shell.html`: `default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http://mdimg.localhost; script-src 'nonce-…'` – the nonce is a fresh random value per launch (`%NONCE%` placeholder replaced in `main.rs`).
 - Document HTML comes from comrak without raw HTML, so it cannot inject scripts.
 - The WebView navigation handler only allows `about:` / `data:`; `http(s)` is routed to the browser, everything else is blocked. File drops are intercepted (`FileDropEvent`), never navigated to.
-- Anything coming from JavaScript (paths, URLs) is treated as untrusted and validated in Rust.
+- Anything coming from JavaScript (paths, URLs) is treated as untrusted and validated in Rust. The image protocol only serves files with image extensions.
 
 ### Files written by the app
 
@@ -198,6 +204,7 @@ This section is the project's "memory". Read it before changing anything.
 | Change Markdown features | `render_md` in `main.rs` (comrak `Options`) |
 | Change document styling | `#doc …` rules in the `<style>` block of `shell.html` |
 | Change print output | `@media print` block in `shell.html` |
+| Image handling (paths, size limit, protocol) | `local_image_url`, `rewrite_images`, `serve_image`, `IMG_BASE` in `main.rs`; keep the host in `img-src` of `shell.html` in sync |
 | New file type accepted for opening | `is_markdown` and the dialog filters in `handle_ipc` (`main.rs`) |
 | Link handling | click handler on `docEl` in `shell.html` and `resolve_link` in `main.rs` |
 | Live-reload behaviour | `Watched`, `start_watcher`, `Ev::Changed` in `main.rs` |
