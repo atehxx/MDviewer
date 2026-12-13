@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pl">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; script-src 'nonce-%NONCE%'">
@@ -80,10 +80,10 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
   <div id="tabs"></div>
 </div>
 <div id="menu" hidden>
-  <button data-cmd="open">Otwórz plik…<span class="k">Ctrl+O</span></button>
-  <button data-cmd="close" id="cmd-close">Zamknij plik<span class="k">Ctrl+W</span></button>
+  <button data-cmd="open">Open file…<span class="k">Ctrl+O</span></button>
+  <button data-cmd="close" id="cmd-close">Close file<span class="k">Ctrl+W</span></button>
   <hr>
-  <button data-cmd="quit">Zamknij program<span class="k">Ctrl+Q</span></button>
+  <button data-cmd="quit">Quit<span class="k">Ctrl+Q</span></button>
 </div>
 <div id="content" tabindex="-1"><div id="doc"></div></div>
 
@@ -92,9 +92,9 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
   var tabs = [], active = -1;
   var $ = function (id) { return document.getElementById(id); };
   var tabsEl = $('tabs'), docEl = $('doc'), contentEl = $('content'), menuEl = $('menu');
-  var HINT = '<p>Uruchom aplikację ze ścieżką do pliku .md w argumencie.</p>' +
-             '<p><code>mdview.exe plik.md</code></p>' +
-             '<p>Albo przeciągnij plik .md na okno lub użyj menu &#9776; &rarr; Otwórz plik (Ctrl+O).</p>';
+  var HINT = '<p>Start the app with the path to a .md file as an argument.</p>' +
+             '<p><code>mdview.exe file.md</code></p>' +
+             '<p>Or drag a .md file onto the window, or use the menu &#9776; &rarr; Open file (Ctrl+O).</p>';
 
   function post(m) { window.ipc.postMessage(m); }
   function saveScroll() { if (active >= 0 && tabs[active]) tabs[active].scroll = contentEl.scrollTop; }
@@ -110,7 +110,7 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
       cb.type = 'checkbox';
       cb.className = 'watch';
       cb.checked = !!t.watch;
-      cb.title = 'Odświeżaj automatycznie po zmianie pliku na dysku';
+      cb.title = 'Reload automatically when the file changes on disk';
       cb.addEventListener('click', function (e) { e.stopPropagation(); });
       cb.addEventListener('change', function () {
         t.watch = cb.checked;
@@ -124,7 +124,7 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
       var x = document.createElement('button');
       x.className = 'x';
       x.textContent = '\u00d7';
-      x.title = 'Zamknij';
+      x.title = 'Close';
       x.addEventListener('click', function (e) { e.stopPropagation(); closeTab(i, true); });
 
       el.addEventListener('click', function () { activate(i); });

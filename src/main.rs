@@ -155,7 +155,7 @@ fn handle_ipc(msg: &str, proxy: &EventLoopProxy<Ev>, watch: &WatchMap) {
             thread::spawn(move || {
                 let f = rfd::FileDialog::new()
                     .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"])
-                    .add_filter("Wszystkie pliki", &["*"])
+                    .add_filter("All files", &["*"])
                     .pick_file();
                 DIALOG_OPEN.store(false, Ordering::SeqCst);
                 if let Some(f) = f {
@@ -394,9 +394,9 @@ fn tab_script(path: &str, func: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
-    let err = |e: String| format!("<p>Nie można otworzyć pliku: {}</p>", esc(&e));
+    let err = |e: String| format!("<p>Cannot open file: {}</p>", esc(&e));
     let html = match fs::metadata(&p) {
-        Ok(m) if m.len() > MAX_FILE => "<p>Plik jest zbyt duży (limit 20 MB).</p>".to_string(),
+        Ok(m) if m.len() > MAX_FILE => "<p>The file is too large (20 MB limit).</p>".to_string(),
         Ok(_) => match fs::read(&p) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
