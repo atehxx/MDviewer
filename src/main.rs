@@ -1,103 +1,648 @@
 #![windows_subsystem = "windows"]
 
 use comrak::{markdown_to_html, Options};
-use std::{env, fs, process::Command};
-use tao::{
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop},
-    window::WindowBuilder,
+use std::{
+    collections::hash_map::RandomState,
+    env,
+    ffi::c_void,
+    fs::{self, File, OpenOptions},
+    hash::{BuildHasher, Hasher},
+    io::{Read, Write},
+    mem::ManuallyDrop,
+    os::windows::io::{FromRawHandle, RawHandle},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use wry::WebViewBuilder;
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    monitor::MonitorHandle,
+    platform::windows::IconExtWindows,
+    window::{Icon, Theme, Window, WindowBuilder},
+};
+use wry::{FileDropEvent, PageLoadEvent, WebViewBuilder};
 
-const CSS: &str = r#"
-:root{color-scheme:light dark}
-body{font:16px/1.6 "Segoe UI",system-ui,sans-serif;max-width:860px;margin:0 auto;padding:24px 32px 64px}
-body.hint{display:flex;align-items:center;justify-content:center;min-height:100vh;
-  max-width:none;margin:0;padding:0;text-align:center;box-sizing:border-box}
-h1,h2{border-bottom:1px solid #8885;padding-bottom:.3em}
-code,pre{font-family:Consolas,monospace;font-size:.92em}
-code{background:#8883;padding:.15em .35em;border-radius:4px}
-pre{background:#8882;padding:14px;border-radius:6px;overflow-x:auto}
-pre code{background:none;padding:0}
-blockquote{margin:0;padding:0 1em;border-left:4px solid #8886;opacity:.85}
-table{border-collapse:collapse}
-th,td{border:1px solid #8886;padding:6px 12px}
-img{max-width:100%}
-a{color:#4493f8}
-hr{border:0;border-top:1px solid #8886}
-"#;
+#[link(name = "user32")]
+extern "system" {
+    fn AllowSetForegroundWindow(process_id: u32) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateNamedPipeW(
+        name: *const u16,
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buffer: u32,
+        in_buffer: u32,
+        default_timeout: u32,
+        security: *const c_void,
+    ) -> *mut c_void;
+    fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
+    fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
+}
+
+const SHELL: &str = include_str!("shell.html");
+const MAX_FILE: u64 = 20 * 1024 * 1024;
+const MAX_IMAGE: u64 = 15 * 1024 * 1024;
+const MAX_IMAGES_TOTAL: u64 = 60 * 1024 * 1024;
+const ERROR_PIPE_BUSY: i32 = 231;
+const ERROR_PIPE_CONNECTED: i32 = 535;
+static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+enum Ev {
+    PageLoaded,
+    Ready,
+    Open(String),
+    Focus,
+    Title(String),
+    Quit,
+}
+
+// ---------- IPC z JavaScript (obsługa obu wariantów sygnatury w wry) ----------
+
+trait IpcBody {
+    fn ipc_body(&self) -> String;
+}
+impl IpcBody for String {
+    fn ipc_body(&self) -> String {
+        self.clone()
+    }
+}
+impl IpcBody for wry::http::Request<String> {
+    fn ipc_body(&self) -> String {
+        self.body().clone()
+    }
+}
+
+fn handle_ipc(msg: &str, proxy: &EventLoopProxy<Ev>) {
+    match msg {
+        "ready" => {
+            let _ = proxy.send_event(Ev::Ready);
+        }
+        "quit" => {
+            let _ = proxy.send_event(Ev::Quit);
+        }
+        "open" => {
+            if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let p = proxy.clone();
+            thread::spawn(move || {
+                let f = rfd::FileDialog::new()
+                    .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"])
+                    .add_filter("Wszystkie pliki", &["*"])
+                    .pick_file();
+                DIALOG_OPEN.store(false, Ordering::SeqCst);
+                if let Some(f) = f {
+                    let _ = p.send_event(Ev::Open(f.to_string_lossy().into_owned()));
+                }
+            });
+        }
+        m if m.starts_with("url:") => open_external(&m[4..]),
+        m if m.starts_with("title:") => {
+            let _ = proxy.send_event(Ev::Title(m[6..].to_string()));
+        }
+        _ => {}
+    }
+}
+
+fn open_external(url: &str) {
+    let ok = (url.starts_with("http://") || url.starts_with("https://"))
+        && url.len() < 4096
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+    if ok {
+        let _ = Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+}
+
+// ---------- pomocnicze ----------
+
+fn data_dir() -> PathBuf {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let d = base.join("mdview");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+fn random_hex() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut s = String::new();
+    for i in 0..4u32 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_u32(i);
+        s.push_str(&format!("{:016x}", h.finish()));
+    }
+    s
+}
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn page(title: &str, body: &str, class: &str) -> String {
-    format!(
-        r#"<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
-<title>{}</title><style>{}</style></head><body class="{}">{}</body></html>"#,
-        esc(title), CSS, class, body
+fn abs_path(arg: &str) -> String {
+    std::path::absolute(arg)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| arg.to_string())
+}
+
+fn is_markdown(p: &Path) -> bool {
+    matches!(
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("md" | "markdown" | "mdown" | "mkd" | "txt")
     )
 }
 
-fn main() {
-    let path = env::args().nth(1);
+fn render_md(text: &str) -> String {
+    let mut o = Options::default();
+    o.extension.table = true;
+    o.extension.strikethrough = true;
+    o.extension.tasklist = true;
+    o.extension.autolink = true;
+    o.extension.footnotes = true;
+    // render.unsafe_ = false (domyślnie): surowy HTML z pliku jest usuwany
+    markdown_to_html(text, &o)
+}
 
-    let (title, html) = match &path {
-        None => (
-            "mdview".to_string(),
-            page(
-                "mdview",
-                "<div>Uruchom aplikację ze ścieżką do pliku .md w argumencie.<br><br><code>mdview.exe plik.md</code></div>",
-                "hint",
-            ),
-        ),
-        Some(p) => {
-            let body = match fs::read_to_string(p) {
-                Ok(text) => {
-                    let mut o = Options::default();
-                    o.extension.table = true;
-                    o.extension.strikethrough = true;
-                    o.extension.tasklist = true;
-                    o.extension.autolink = true;
-                    o.extension.footnotes = true;
-                    // render.unsafe_ = false (domyślnie): surowy HTML z pliku jest usuwany
-                    markdown_to_html(&text, &o)
-                }
-                Err(e) => format!("<p>Nie można otworzyć pliku: {}</p>", esc(&e.to_string())),
-            };
-            (p.clone(), page(p, &body, ""))
+// ---------- obrazki lokalne: osadzane w dokumencie jako data: ----------
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for c in data.chunks(3) {
+        let b1 = *c.get(1).unwrap_or(&0) as u32;
+        let b2 = *c.get(2).unwrap_or(&0) as u32;
+        let n = ((c[0] as u32) << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
         }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn local_image(url: &str, base: &Path, budget: &mut u64) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if url.is_empty()
+        || lower.starts_with("data:")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("//")
+    {
+        return None;
+    }
+    let decoded = pct_decode(&url.replace("&amp;", "&"));
+    let path = base.join(&decoded); // ścieżka bezwzględna zastępuje bazową
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        _ => return None,
     };
+    let len = fs::metadata(&path).ok()?.len();
+    if len > MAX_IMAGE || len > *budget {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    *budget -= bytes.len() as u64;
+    Some(format!("data:{};base64,{}", mime, b64(&bytes)))
+}
 
-    let event_loop = EventLoop::new();
-    let window = WindowBuilder::new()
-        .with_title(format!("{} - mdview", title))
-        .with_inner_size(tao::dpi::LogicalSize::new(960.0, 800.0))
-        .build(&event_loop)
-        .unwrap();
+fn inline_images(html: &str, base: &Path) -> String {
+    const KEY: &str = "<img src=\"";
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    let mut budget = MAX_IMAGES_TOTAL;
+    while let Some(i) = rest.find(KEY) {
+        let start = i + KEY.len();
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let Some(end) = tail.find('"') else {
+            rest = tail;
+            break;
+        };
+        let url = &tail[..end];
+        match local_image(url, base, &mut budget) {
+            Some(data_uri) => out.push_str(&data_uri),
+            None => out.push_str(url),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
 
-    let _webview = WebViewBuilder::new(&window)
-        .with_html(html)
+fn tab_script(path: &str) -> String {
+    let p = PathBuf::from(path);
+    let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let err = |e: String| format!("<p>Nie można otworzyć pliku: {}</p>", esc(&e));
+    let html = match fs::metadata(&p) {
+        Ok(m) if m.len() > MAX_FILE => "<p>Plik jest zbyt duży (limit 20 MB).</p>".to_string(),
+        Ok(_) => match fs::read(&p) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                inline_images(&render_md(text.trim_start_matches('\u{feff}')), &base)
+            }
+            Err(e) => err(e.to_string()),
+        },
+        Err(e) => err(e.to_string()),
+    };
+    let tab = serde_json::json!({ "path": path, "name": name, "html": html });
+    format!("addTab({});", tab)
+}
+
+fn bring_to_front(w: &Window) {
+    w.set_visible(true);
+    w.set_minimized(false);
+    w.set_focus();
+}
+
+// ---------- jedna instancja: named pipe ----------
+
+fn pipe_name() -> String {
+    let user: String = env::var("USERNAME")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    format!(r"\\.\pipe\mdview-{}", user)
+}
+
+// Tworzy pierwszą (i jedyną) instancję pipe'a. Zwraca None, jeśli już istnieje.
+fn create_pipe() -> Option<usize> {
+    let name: Vec<u16> = pipe_name().encode_utf16().chain(std::iter::once(0)).collect();
+    // PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE
+    // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
+    let h = unsafe {
+        CreateNamedPipeW(name.as_ptr(), 0x0000_0001 | 0x0008_0000, 0x0000_0008, 1, 0, 65536, 0, std::ptr::null())
+    };
+    if h as isize == -1 {
+        None
+    } else {
+        Some(h as usize)
+    }
+}
+
+fn start_pipe_server(handle: usize, proxy: EventLoopProxy<Ev>) {
+    thread::spawn(move || {
+        let h = handle as *mut c_void;
+        loop {
+            let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED);
+            if connected {
+                let file = ManuallyDrop::new(unsafe { File::from_raw_handle(h as RawHandle) });
+                let mut buf = Vec::new();
+                let _ = (&*file).take(65536).read_to_end(&mut buf);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let paths: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(64)
+                    .collect();
+                if paths.is_empty() {
+                    let _ = proxy.send_event(Ev::Focus);
+                } else {
+                    for p in paths {
+                        let _ = proxy.send_event(Ev::Open(p.to_string()));
+                    }
+                }
+            }
+            unsafe {
+                DisconnectNamedPipe(h);
+            }
+        }
+    });
+}
+
+// Przekazuje ścieżki do działającej instancji. false = żadna nie działa.
+fn send_to_running(paths: &[String]) -> bool {
+    let name = pipe_name();
+    for _ in 0..20 {
+        match OpenOptions::new().write(true).open(&name) {
+            Ok(mut f) => {
+                // pozwól działającemu oknu wyjść na wierzch
+                unsafe {
+                    AllowSetForegroundWindow(u32::MAX);
+                }
+                let mut msg = paths.join("\n");
+                msg.push('\n');
+                return f.write_all(msg.as_bytes()).is_ok();
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+// ---------- zapamiętywanie okna ----------
+
+struct State {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    maximized: bool,
+    mon_name: String,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    mon_scale: f64,
+}
+
+fn load_state() -> Option<State> {
+    let txt = fs::read_to_string(data_dir().join("window.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let i = |k: &str| v.get(k).and_then(|x| x.as_i64());
+    Some(State {
+        x: i("x")? as i32,
+        y: i("y")? as i32,
+        w: i("w")? as u32,
+        h: i("h")? as u32,
+        maximized: v.get("maximized")?.as_bool()?,
+        mon_name: v.get("mon_name")?.as_str()?.to_string(),
+        mon_x: i("mon_x")? as i32,
+        mon_y: i("mon_y")? as i32,
+        mon_w: i("mon_w")? as u32,
+        mon_h: i("mon_h")? as u32,
+        mon_scale: v.get("mon_scale")?.as_f64()?,
+    })
+}
+
+fn save_state(s: &State) {
+    let v = serde_json::json!({
+        "x": s.x, "y": s.y, "w": s.w, "h": s.h, "maximized": s.maximized,
+        "mon_name": s.mon_name, "mon_x": s.mon_x, "mon_y": s.mon_y,
+        "mon_w": s.mon_w, "mon_h": s.mon_h, "mon_scale": s.mon_scale,
+    });
+    let _ = fs::write(data_dir().join("window.json"), v.to_string());
+}
+
+fn same_res(m: &MonitorHandle, s: &State) -> bool {
+    let sz = m.size();
+    sz.width == s.mon_w && sz.height == s.mon_h && (m.scale_factor() - s.mon_scale).abs() < 0.01
+}
+
+// Monitor o tej samej rozdzielczości i skali: najpierw ten sam (nazwa), potem w tym samym
+// miejscu pulpitu, na końcu dowolny pasujący (np. gdy został tylko jeden monitor).
+fn pick_monitor<'a>(mons: &'a [MonitorHandle], s: &State) -> Option<&'a MonitorHandle> {
+    mons.iter()
+        .find(|m| same_res(m, s) && m.name().as_deref() == Some(s.mon_name.as_str()))
+        .or_else(|| {
+            mons.iter().find(|m| {
+                let p = m.position();
+                same_res(m, s) && p.x == s.mon_x && p.y == s.mon_y
+            })
+        })
+        .or_else(|| mons.iter().find(|m| same_res(m, s)))
+}
+
+fn restore_rect(
+    mons: &[MonitorHandle],
+    s: &State,
+) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    let m = pick_monitor(mons, s)?;
+    let mp = m.position();
+    let ms = m.size();
+    let w = s.w.min(ms.width).max(300);
+    let h = s.h.min(ms.height).max(200);
+    // pozycja względem monitora, na którym okno było zapisane
+    let rel_x = s.x - s.mon_x;
+    let rel_y = s.y - s.mon_y;
+    let min_x = mp.x - 16;
+    let min_y = mp.y - 16;
+    let max_x = (mp.x + ms.width as i32 - w as i32).max(min_x);
+    let max_y = (mp.y + ms.height as i32 - h as i32).max(min_y);
+    let x = (mp.x + rel_x).clamp(min_x, max_x);
+    let y = (mp.y + rel_y).clamp(min_y, max_y);
+    Some((PhysicalPosition::new(x, y), PhysicalSize::new(w, h)))
+}
+
+fn persist(window: &Window, pos: Option<PhysicalPosition<i32>>, size: PhysicalSize<u32>) {
+    let (Some(pos), Some(m)) = (pos, window.current_monitor()) else { return };
+    let ms = m.size();
+    let mp = m.position();
+    save_state(&State {
+        x: pos.x,
+        y: pos.y,
+        w: size.width,
+        h: size.height,
+        maximized: window.is_maximized(),
+        mon_name: m.name().unwrap_or_default(),
+        mon_x: mp.x,
+        mon_y: mp.y,
+        mon_w: ms.width,
+        mon_h: ms.height,
+        mon_scale: m.scale_factor(),
+    });
+}
+
+// ---------- main ----------
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let _ = fs::write(env::temp_dir().join("mdview-error.log"), info.to_string());
+    }));
+
+    let args: Vec<String> = env::args().skip(1).map(|a| abs_path(&a)).collect();
+
+    // Albo przekazujemy ścieżki do działającej instancji, albo sami zostajemy nią.
+    let mut pipe: Option<usize> = None;
+    for _ in 0..30 {
+        if send_to_running(&args) {
+            return;
+        }
+        if let Some(h) = create_pipe() {
+            pipe = Some(h);
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    if let Some(h) = pipe {
+        start_pipe_server(h, proxy.clone());
+    }
+
+    let mons: Vec<MonitorHandle> = event_loop.available_monitors().collect();
+    let saved = load_state();
+    let rect = saved.as_ref().and_then(|s| restore_rect(&mons, s));
+
+    let mut builder = WindowBuilder::new()
+        .with_title("mdview")
+        .with_visible(false) // pokażemy po wyrenderowaniu treści
+        .with_window_icon(Icon::from_resource(1, None).ok());
+    builder = match (&saved, rect) {
+        (Some(s), Some((pos, size))) => builder
+            .with_position(pos)
+            .with_inner_size(size)
+            .with_maximized(s.maximized),
+        _ => builder.with_inner_size(LogicalSize::new(960.0, 800.0)),
+    };
+    let window = builder.build(&event_loop).unwrap();
+
+    let bg = match window.theme() {
+        Theme::Dark => (18, 18, 18, 255),
+        _ => (255, 255, 255, 255),
+    };
+    let shell = SHELL.replace("%NONCE%", &random_hex());
+
+    let ipc_proxy = proxy.clone();
+    let load_proxy = proxy.clone();
+    let drop_proxy = proxy.clone();
+    let webview = WebViewBuilder::new(&window)
+        .with_background_color(bg)
+        .with_html(shell)
+        .with_ipc_handler(move |req| handle_ipc(&req.ipc_body(), &ipc_proxy))
+        .with_on_page_load_handler(move |event, _url| {
+            if let PageLoadEvent::Finished = event {
+                let _ = load_proxy.send_event(Ev::PageLoaded);
+            }
+        })
+        .with_file_drop_handler(move |event| {
+            if let FileDropEvent::Dropped { paths, .. } = event {
+                for p in paths {
+                    if is_markdown(&p) {
+                        let _ = drop_proxy.send_event(Ev::Open(p.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+            true // blokuj domyślne zachowanie WebView (nawigację do upuszczonego pliku)
+        })
         .with_navigation_handler(|url| {
             if url.starts_with("http://") || url.starts_with("https://") {
-                // linki zewnętrzne: domyślna przeglądarka, bez shella
-                let _ = Command::new("rundll32")
-                    .args(["url.dll,FileProtocolHandler", &url])
-                    .spawn();
+                open_external(&url);
                 false
             } else {
-                // pozwól tylko na wewnętrzne ładowanie strony startowej
                 url.starts_with("about:") || url.starts_with("data:")
             }
         })
         .build()
         .unwrap();
 
+    // zabezpieczenie: pokaż okno po 1,5 s, nawet gdyby sygnał "ready" nie nadszedł
+    let fallback = proxy.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1500));
+        let _ = fallback.send_event(Ev::Ready);
+    });
+
+    let mut pending = args;
+    let mut loaded = false;
+    let mut shown = false;
+    let mut normal_pos = rect.map(|r| r.0).or_else(|| window.outer_position().ok());
+    let mut normal_size = rect.map(|r| r.1).unwrap_or_else(|| window.inner_size());
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::UserEvent(Ev::PageLoaded) => {
+                if !loaded {
+                    loaded = true;
+                    for p in pending.drain(..) {
+                        let _ = webview.evaluate_script(&tab_script(&p));
+                    }
+                    let _ = webview.evaluate_script("window.ipc.postMessage('ready');");
+                }
+            }
+            Event::UserEvent(Ev::Ready) => {
+                if !shown {
+                    shown = true;
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+            }
+            Event::UserEvent(Ev::Open(p)) => {
+                if loaded {
+                    let _ = webview.evaluate_script(&tab_script(&p));
+                } else {
+                    pending.push(p);
+                }
+                if shown {
+                    bring_to_front(&window);
+                }
+            }
+            Event::UserEvent(Ev::Focus) => {
+                if shown {
+                    bring_to_front(&window);
+                }
+            }
+            Event::UserEvent(Ev::Title(t)) => {
+                if t.is_empty() {
+                    window.set_title("mdview");
+                } else {
+                    window.set_title(&format!("{} - mdview", t));
+                }
+            }
+            Event::UserEvent(Ev::Quit) => {
+                persist(&window, normal_pos, normal_size);
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent { event: WindowEvent::Moved(pos), .. } => {
+                if !window.is_maximized() && pos.x > -30000 && pos.y > -30000 {
+                    normal_pos = Some(pos);
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
+                if !window.is_maximized() && size.width > 0 && size.height > 0 {
+                    normal_size = size;
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                persist(&window, normal_pos, normal_size);
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
         }
     });
 }
