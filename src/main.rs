@@ -2,7 +2,7 @@
 
 use comrak::{markdown_to_html, Options};
 use std::{
-    collections::hash_map::RandomState,
+    collections::{hash_map::RandomState, HashMap},
     env,
     ffi::c_void,
     fs::{self, File, OpenOptions},
@@ -12,7 +12,10 @@ use std::{
     os::windows::io::{FromRawHandle, RawHandle},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +25,7 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     monitor::MonitorHandle,
     platform::windows::IconExtWindows,
-    window::{Icon, Theme, Window, WindowBuilder},
+    window::{Icon, Theme, UserAttentionType, Window, WindowBuilder},
 };
 use wry::{FileDropEvent, PageLoadEvent, WebViewBuilder};
 
@@ -59,9 +62,65 @@ enum Ev {
     PageLoaded,
     Ready,
     Open(String),
+    Changed(String),
     Focus,
     Title(String),
     Quit,
+}
+
+// ---------- monitorowanie zmian plików (odpytywanie daty modyfikacji i rozmiaru) ----------
+
+type Stamp = (SystemTime, u64);
+
+struct Watched {
+    enabled: bool,
+    emitted: Option<Stamp>, // stan pliku, który jest już wyświetlony
+    seen: Option<Stamp>,    // stan z poprzedniego sprawdzenia (czekamy aż się ustabilizuje)
+}
+
+type WatchMap = Arc<Mutex<HashMap<String, Watched>>>;
+
+fn stamp_of(path: &str) -> Option<Stamp> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+// Wywoływane tuż przed (ponownym) wczytaniem pliku do karty.
+fn watch_register(watch: &WatchMap, path: &str) {
+    let st = stamp_of(path);
+    if let Ok(mut m) = watch.lock() {
+        let w = m.entry(path.to_string()).or_insert(Watched {
+            enabled: true,
+            emitted: st,
+            seen: st,
+        });
+        w.emitted = st;
+        w.seen = st;
+    }
+}
+
+fn start_watcher(watch: WatchMap, proxy: EventLoopProxy<Ev>) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(500));
+        let mut changed: Vec<String> = Vec::new();
+        if let Ok(mut m) = watch.lock() {
+            for (path, w) in m.iter_mut() {
+                if !w.enabled {
+                    continue;
+                }
+                // plik chwilowo nieobecny (zapis atomowy edytora): nic nie zmieniamy
+                let Some(cur) = stamp_of(path) else { continue };
+                if Some(cur) != w.emitted && Some(cur) == w.seen {
+                    w.emitted = Some(cur);
+                    changed.push(path.clone());
+                }
+                w.seen = Some(cur);
+            }
+        }
+        for p in changed {
+            let _ = proxy.send_event(Ev::Changed(p));
+        }
+    });
 }
 
 // ---------- IPC z JavaScript (obsługa obu wariantów sygnatury w wry) ----------
@@ -80,7 +139,7 @@ impl IpcBody for wry::http::Request<String> {
     }
 }
 
-fn handle_ipc(msg: &str, proxy: &EventLoopProxy<Ev>) {
+fn handle_ipc(msg: &str, proxy: &EventLoopProxy<Ev>, watch: &WatchMap) {
     match msg {
         "ready" => {
             let _ = proxy.send_event(Ev::Ready);
@@ -107,6 +166,22 @@ fn handle_ipc(msg: &str, proxy: &EventLoopProxy<Ev>) {
         m if m.starts_with("url:") => open_external(&m[4..]),
         m if m.starts_with("title:") => {
             let _ = proxy.send_event(Ev::Title(m[6..].to_string()));
+        }
+        // watch:1:<ścieżka> albo watch:0:<ścieżka>
+        m if m.starts_with("watch:") => {
+            let rest = &m[6..];
+            if let (Some(flag), Some(path)) = (rest.get(..1), rest.get(2..)) {
+                if let Ok(mut w) = watch.lock() {
+                    if let Some(e) = w.get_mut(path) {
+                        e.enabled = flag == "1";
+                    }
+                }
+            }
+        }
+        m if m.starts_with("unwatch:") => {
+            if let Ok(mut w) = watch.lock() {
+                w.remove(&m[8..]);
+            }
         }
         _ => {}
     }
@@ -202,7 +277,7 @@ fn pct_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
+        if b[i] == b'%' && i + 2 < b.len() {
             let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
             if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
@@ -273,7 +348,8 @@ fn inline_images(html: &str, base: &Path) -> String {
     out
 }
 
-fn tab_script(path: &str) -> String {
+// func: "addTab" (nowa/aktywowana karta) albo "updateTab" (ciche odświeżenie treści)
+fn tab_script(path: &str, func: &str) -> String {
     let p = PathBuf::from(path);
     let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let name = p
@@ -293,7 +369,12 @@ fn tab_script(path: &str) -> String {
         Err(e) => err(e.to_string()),
     };
     let tab = serde_json::json!({ "path": path, "name": name, "html": html });
-    format!("addTab({});", tab)
+    format!("{}({});", func, tab)
+}
+
+fn push_tab(webview: &wry::WebView, watch: &WatchMap, path: &str) {
+    watch_register(watch, path);
+    let _ = webview.evaluate_script(&tab_script(path, "addTab"));
 }
 
 fn bring_to_front(w: &Window) {
@@ -514,6 +595,9 @@ fn main() {
         start_pipe_server(h, proxy.clone());
     }
 
+    let watch: WatchMap = Arc::new(Mutex::new(HashMap::new()));
+    start_watcher(watch.clone(), proxy.clone());
+
     let mons: Vec<MonitorHandle> = event_loop.available_monitors().collect();
     let saved = load_state();
     let rect = saved.as_ref().and_then(|s| restore_rect(&mons, s));
@@ -538,12 +622,13 @@ fn main() {
     let shell = SHELL.replace("%NONCE%", &random_hex());
 
     let ipc_proxy = proxy.clone();
+    let ipc_watch = watch.clone();
     let load_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
     let webview = WebViewBuilder::new(&window)
         .with_background_color(bg)
         .with_html(shell)
-        .with_ipc_handler(move |req| handle_ipc(&req.ipc_body(), &ipc_proxy))
+        .with_ipc_handler(move |req| handle_ipc(&req.ipc_body(), &ipc_proxy, &ipc_watch))
         .with_on_page_load_handler(move |event, _url| {
             if let PageLoadEvent::Finished = event {
                 let _ = load_proxy.send_event(Ev::PageLoaded);
@@ -580,6 +665,7 @@ fn main() {
     let mut pending = args;
     let mut loaded = false;
     let mut shown = false;
+    let mut focused = false;
     let mut normal_pos = rect.map(|r| r.0).or_else(|| window.outer_position().ok());
     let mut normal_size = rect.map(|r| r.1).unwrap_or_else(|| window.inner_size());
 
@@ -590,7 +676,7 @@ fn main() {
                 if !loaded {
                     loaded = true;
                     for p in pending.drain(..) {
-                        let _ = webview.evaluate_script(&tab_script(&p));
+                        push_tab(&webview, &watch, &p);
                     }
                     let _ = webview.evaluate_script("window.ipc.postMessage('ready');");
                 }
@@ -604,12 +690,21 @@ fn main() {
             }
             Event::UserEvent(Ev::Open(p)) => {
                 if loaded {
-                    let _ = webview.evaluate_script(&tab_script(&p));
+                    push_tab(&webview, &watch, &p);
                 } else {
                     pending.push(p);
                 }
                 if shown {
                     bring_to_front(&window);
+                }
+            }
+            Event::UserEvent(Ev::Changed(p)) => {
+                if loaded {
+                    // ciche odświeżenie treści; okna nie przywracamy ani nie wynosimy na wierzch
+                    let _ = webview.evaluate_script(&tab_script(&p, "updateTab"));
+                    if shown && !focused {
+                        window.request_user_attention(Some(UserAttentionType::Informational));
+                    }
                 }
             }
             Event::UserEvent(Ev::Focus) => {
@@ -627,6 +722,12 @@ fn main() {
             Event::UserEvent(Ev::Quit) => {
                 persist(&window, normal_pos, normal_size);
                 *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent { event: WindowEvent::Focused(f), .. } => {
+                focused = f;
+                if f {
+                    window.request_user_attention(None);
+                }
             }
             Event::WindowEvent { event: WindowEvent::Moved(pos), .. } => {
                 if !window.is_maximized() && pos.x > -30000 && pos.y > -30000 {

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="240" viewBox="0 0 480 240">
+  <rect width="480" height="240" rx="22" fill="#18243a"/>
+  <path d="M55 180 L145 45 L235 180 Z" fill="#55c7a5"/>
+  <circle cx="330" cy="112" r="62" fill="#ffb454"/>
+  <text x="240" y="220" text-anchor="middle" font-family="sans-serif" font-size="18" fill="white">SVG vector sample</text>
+</svg>

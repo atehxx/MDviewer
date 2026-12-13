@@ -23,6 +23,7 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
 .tab .x{border:0;background:none;color:inherit;width:20px;height:20px;padding:0;border-radius:4px;
   font-size:16px;line-height:18px;opacity:.6;cursor:pointer}
 .tab .x:hover{background:var(--hov);opacity:1}
+.tab .watch{flex:none;width:13px;height:13px;margin:0;accent-color:#4493f8;cursor:pointer}
 
 #menu{position:fixed;top:36px;left:0;z-index:10;min-width:250px;background:var(--bar);
   border:1px solid #8886;border-radius:0 0 6px 0;padding:4px;box-shadow:0 6px 16px #0004}
@@ -75,47 +76,75 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
   function post(m) { window.ipc.postMessage(m); }
   function saveScroll() { if (active >= 0 && tabs[active]) tabs[active].scroll = contentEl.scrollTop; }
 
-  function render() {
+  function renderTabs() {
     tabsEl.textContent = '';
     tabs.forEach(function (t, i) {
       var el = document.createElement('div');
       el.className = 'tab' + (i === active ? ' active' : '');
       el.title = t.path;
+
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'watch';
+      cb.checked = !!t.watch;
+      cb.title = 'Odświeżaj automatycznie po zmianie pliku na dysku';
+      cb.addEventListener('click', function (e) { e.stopPropagation(); });
+      cb.addEventListener('change', function () {
+        t.watch = cb.checked;
+        post('watch:' + (t.watch ? '1' : '0') + ':' + t.path);
+      });
+
       var label = document.createElement('span');
       label.className = 'label';
       label.textContent = t.name;
+
       var x = document.createElement('button');
       x.className = 'x';
       x.textContent = '\u00d7';
       x.title = 'Zamknij';
-      x.addEventListener('click', function (e) { e.stopPropagation(); closeTab(i); });
+      x.addEventListener('click', function (e) { e.stopPropagation(); closeTab(i, true); });
+
       el.addEventListener('click', function () { activate(i); });
-      el.addEventListener('auxclick', function (e) { if (e.button === 1) { e.preventDefault(); closeTab(i); } });
+      el.addEventListener('auxclick', function (e) {
+        if (e.button === 1) { e.preventDefault(); closeTab(i, true); }
+      });
+      el.appendChild(cb);
       el.appendChild(label);
       el.appendChild(x);
       tabsEl.appendChild(el);
     });
     $('cmd-close').disabled = active < 0;
+    var a = tabsEl.children[active];
+    if (a && a.scrollIntoView) a.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function renderDoc() {
     var t = tabs[active];
     if (t) {
       docEl.className = '';
       docEl.innerHTML = t.html;
       contentEl.scrollTop = t.scroll || 0;
-      var a = tabsEl.children[active];
-      if (a && a.scrollIntoView) a.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       post('title:' + t.path);
     } else {
       docEl.className = 'hint';
       docEl.innerHTML = HINT;
       post('title:');
     }
+  }
+
+  function render() {
+    renderTabs();
+    renderDoc();
     contentEl.focus({ preventScroll: true });
   }
 
   function activate(i) { saveScroll(); active = i; render(); }
 
-  function closeTab(i) {
+  // viaMouse = zamknięcie myszką na karcie; ostatnia karta zamyka wtedy program
+  function closeTab(i, viaMouse) {
+    if (viaMouse && tabs.length === 1) { post('quit'); return; }
     saveScroll();
+    post('unwatch:' + tabs[i].path);
     tabs.splice(i, 1);
     if (tabs.length === 0) active = -1;
     else if (i < active) active--;
@@ -128,14 +157,23 @@ body{display:flex;flex-direction:column;font:16px/1.6 "Segoe UI",system-ui,sans-
     saveScroll();
     var i = tabs.findIndex(function (x) { return x.path === t.path; });
     if (i >= 0) { tabs[i].html = t.html; tabs[i].name = t.name; }
-    else { tabs.push({ path: t.path, name: t.name, html: t.html, scroll: 0 }); i = tabs.length - 1; }
+    else { tabs.push({ path: t.path, name: t.name, html: t.html, scroll: 0, watch: true }); i = tabs.length - 1; }
     active = i;
     render();
   };
 
+  // odświeżenie treści po zmianie pliku: bez przełączania karty, z zachowaniem przewijania
+  window.updateTab = function (t) {
+    var i = tabs.findIndex(function (x) { return x.path === t.path; });
+    if (i < 0) return;
+    tabs[i].html = t.html;
+    tabs[i].name = t.name;
+    if (i === active) { saveScroll(); renderDoc(); }
+  };
+
   function run(cmd) {
     if (cmd === 'open') post('open');
-    else if (cmd === 'close') { if (active >= 0) closeTab(active); }
+    else if (cmd === 'close') { if (active >= 0) closeTab(active, false); }
     else if (cmd === 'quit') post('quit');
   }
 
